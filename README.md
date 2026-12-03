@@ -24,7 +24,7 @@ corepack enable
 
 ### GeckoDriver (optional, Selenium-based browser testing only)
 
-Only needed if you run automated browser tests through Selenium/Marionette — **not** required for the unit tests below (Vitest runs in a Node.js/jsdom environment, no browser needed). If you do, install [GeckoDriver](https://github.com/mozilla/geckodriver) and ensure it's on your `PATH`:
+Only needed if you run automated browser tests through Selenium/Marionette — **not** required for the unit tests below (Vitest runs in a Node.js/jsdom environment, no browser needed). The smoke test pins geckodriver to the newest binary in the local webdriver-manager cache instead of requiring it on your `PATH` (see [Browser Smoke Test](#browser-smoke-test)), so no manual install is needed as long as a cached binary exists (e.g. from a previous run). Otherwise, install [GeckoDriver](https://github.com/mozilla/geckodriver) and ensure it's on your `PATH`:
 
 ```bash
 # Fedora
@@ -196,15 +196,15 @@ Current coverage: all services (`MessageService`, `PersistService`, `TreehttpSer
 2. The version header matches the backend `/api/version` response.
 3. A Perl-regex common-name search (English `marula`) returns 6 trees.
 4. A result links to the tree detail page, which renders.
-5. A genus regex search (`^A`) returns genera.
-6. A family regex search (`ceae$`) returns families.
+5. A regex encode/decode round-trip (5a/5b/5c): search terms containing special characters (`wood†?$`, `^A`, `ceae$`) are percent-encoded by `TreehttpService.encode()` (`encodeURIComponent`) and the backend decodes the path segment and applies the ORIGINAL regex to MongoDB. Verified two ways per term:
+   - the app log (`app-messages`) shows the exact percent-encoded API URL segment, and
+   - the result count matches the known-good count from the pre-change version (DB is static): **212** trees / **45** genera / **132** families.
 
-A console + XHR network hook is installed after the initial page load; because the app is an SPA, the hook survives router navigation, so console errors and API calls made during the test are captured and printed at the end (and on failure).
+A console + fetch network hook is installed after the initial page load and re-installed after each full-page navigation; because the app is an SPA, in-app (router) navigation keeps the hook alive, so console errors and API calls made during the test are captured and printed at the end (and on failure).
 
 ### Prerequisites
 
 - Firefox on `PATH`
-- GeckoDriver on `PATH` (see [Prerequisites](#geckodriver-optional-selenium-based-browser-testing-only))
 - The `firefox-testing` skill (`FirefoxTester`) — path overridable via the `FIREFOX_TESTING_SKILL` env var (default: `~/.pi/agent/skills/firefox-testing`)
 - The backend running (see `TreesBackend/deno_go.sh` or `deno task start`)
 - The Angular dev server with API proxy on port **4200**:
@@ -212,6 +212,8 @@ A console + XHR network hook is installed after the initial page load; because t
   ```bash
   ng serve --proxy-config proxy.json
   ```
+
+> Geckodriver is not required on `PATH`: the test pins to the newest binary in the local webdriver-manager cache (`~/.cache/selenium/geckodriver/...`). Set `SKIP_GECODRIVER_PIN=1` to force the normal webdriver-manager download flow (which needs internet access).
 
 ### Running
 
