@@ -14,19 +14,20 @@ Checks:
   3. Perl-regex common-name search (English 'marula') returns 6 trees.
   4. A result links to the tree detail page, which renders.
   5. Regex encode/decode round-trip (5a/5b/5c): search terms containing special
-     characters ('wood\u2020?$', 'ceae$', '^A') are percent-encoded by
+     characters ('wood\u2020?$', '^A', 'ceae$') are percent-encoded by
      TreehttpService.encode() (encodeURIComponent), the backend decodes
      the path segment and applies the ORIGINAL regex to MongoDB. Verified
      two ways per term:
        a. the app log shows the exact encoded API URL segment, and
        b. the result count equals the known-good count from the pre-change
-          version (DB is static): 212 / 132 / 45.
+          version (DB is static): 212 / 45 / 132.
 
 Debug console access:
-  A console + XHR network hook is installed after the initial page load.
-  Because the app is an SPA, in-app (router) navigation keeps the hook
-  alive, so console errors and API calls made during the test are
-  captured and printed at the end (and on failure).
+  A console + fetch network hook is installed after the initial page load
+  and re-installed after each full-page navigation. Because the app is an
+  SPA, in-app (router) navigation keeps the hook alive, so console errors
+  and API calls made during the test are captured and printed at the end
+  (and on failure).
 
 Usage:
     python3 test/smoke_test.py [base_url]
@@ -37,6 +38,9 @@ Requires:
   - Firefox on PATH
   - The firefox-testing skill (FirefoxTester) — path overridable via
     FIREFOX_TESTING_SKILL env var.
+  - Geckodriver does NOT need to be on PATH: the test pins to the newest
+    binary in the local webdriver-manager cache (set SKIP_GECODRIVER_PIN=1
+    to force the normal webdriver-manager download flow).
 """
 
 import os
@@ -79,7 +83,7 @@ BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:4200"
 
 TITLE = "Dictionary of Names for Southern African Trees"
 
-# Installs console + XHR capture on window.__logs. Survives SPA (router)
+# Installs console + fetch capture on window.__logs. Survives SPA (router)
 # navigation; wiped by full page loads (re-install after t.navigate()).
 HOOK = r"""
 window.__logs = [];
@@ -88,13 +92,14 @@ console.error = (...a) => { window.__logs.push('ERROR: ' + a.map(String).join(' 
 console.warn  = (...a) => { window.__logs.push('WARN:  ' + a.map(String).join(' ').slice(0, 200)); ow(...a); };
 window.addEventListener('error', e => window.__logs.push('ONERROR: ' + e.message));
 window.addEventListener('unhandledrejection', e => window.__logs.push('REJECT: ' + String(e.reason).slice(0, 200)));
-const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
-XMLHttpRequest.prototype.open = function (m, u) { this.__u = u; this.__m = m; return oo.apply(this, arguments); };
-XMLHttpRequest.prototype.send = function () {
-  this.addEventListener('loadend', () => {
-    window.__logs.push('NET: ' + this.__m + ' ' + this.__u + ' -> ' + this.status);
-  });
-  return os.apply(this, arguments);
+const _fetch = window.fetch;
+window.fetch = function (input, init) {
+  const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+  const method = (init && init.method) || (input && input.method) || 'GET';
+  return Promise.resolve(_fetch(input, init)).then(
+    resp => { window.__logs.push('NET: ' + method + ' ' + url + ' -> ' + resp.status); return resp; },
+    err => { window.__logs.push('NET: ' + method + ' ' + url + ' -> ERROR ' + String(err).slice(0, 150)); throw err; }
+  );
 };
 return 'hooked';
 """
@@ -103,8 +108,9 @@ failures = []
 
 
 def check(name, condition, detail=""):
+    """Print a PASS/FAIL line. Detail is printed on failure only."""
     status = "PASS" if condition else "FAIL"
-    print(f"{status}: {name}" + (f" ({detail})" if detail else ""))
+    print(f"{status}: {name}" + (f" ({detail})" if detail and not condition else ""))
     if not condition:
         failures.append(name)
     return condition
@@ -124,122 +130,133 @@ def dump_logs(t, label):
         print("   ", line[:220])
 
 
+def run_checks(t):
+    # 1. App boots, redirects to /search
+    t.navigate(BASE + "/")
+    t.wait_for_url_contains("/search", timeout=30)
+    t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
+    check("app boots and redirects to /search", "/search" in t.get_url(), t.get_url())
+
+    t.wait(3)
+    t.execute_script(HOOK)
+
+    # 2. Version header matches backend /api/version
+    t.wait(7)
+    version = t.get_text(By.CSS_SELECTOR, "h1.version").strip()
+    api_version = t.execute_script(
+        "return fetch('/api/version').then(r => r.json()).then(j => j.version)"
+    )
+    check(
+        "version header matches backend",
+        version == api_version,
+        f"header='{version}' backend='{api_version}'",
+    )
+
+    # 3. Regex name search: 'marula' in English
+    t.type_text(By.CSS_SELECTOR, "input[formcontrolname='searchterm']", "marula")
+    t.click(By.XPATH, "//button[contains(., 'Search names')]")
+    t.wait_for_url_contains("/trees/Eng/marula", timeout=30)
+    t.wait(4)
+    heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
+    rows = t.execute_script("return document.querySelectorAll('table tr').length")
+    name_search_ok = check(
+        "name search 'marula' returns 6 trees",
+        "6 Trees" in heading, f"'{heading}', rows={rows}",
+    )
+
+    # 4. First result links to detail page (needs step 3 results)
+    if name_search_ok:
+        t.click(By.CSS_SELECTOR, "table a")
+        t.wait_for_url_contains("/detail/", timeout=30)
+        t.wait_for_text(By.CSS_SELECTOR, "h2.detail", "Lannea", timeout=30)
+        detail_heading = t.get_text(By.CSS_SELECTOR, "h2.detail").strip()
+        check("tree detail page renders", "Lannea" in detail_heading, detail_heading)
+    else:
+        check("tree detail page renders", False, "skipped: no search results")
+
+    # 5. Regex encode/decode round-trip: special characters in the search
+    # term must survive  form -> router URL -> TreehttpService.encode()
+    # (encodeURIComponent) -> Express path-param decode -> MongoDB $regex.
+    # The DB is static, so the known-good counts from the pre-change
+    # version are the ground truth.
+
+    # 5a. Name search with default term 'wood\u2020?$' (thorn, '?', '$') -> 212 trees
+    t.navigate(BASE + "/search")
+    t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
+    t.wait(3)
+    t.execute_script(HOOK)
+    t.type_text(By.CSS_SELECTOR, "input[formcontrolname='searchterm']", "wood\u2020?$")
+    t.click(By.XPATH, "//button[contains(., 'Search names')]")
+    t.wait_for_url_contains("/trees/Eng/", timeout=30)
+    t.wait(6)  # 212 results take a moment to render
+    heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
+    check(
+        "name search 'wood\u2020?$' returns 212 trees",
+        heading == "Found 212 Trees", f"'{heading}'",
+    )
+    log = log_text(t)
+    check(
+        "cnlan API URL segment is percent-encoded (wood\u2020?$ -> wood%E2%80%A0%3F%24)",
+        "cnlan/Eng/wood%E2%80%A0%3F%24" in log,
+        "no encoded URL in app log",
+    )
+
+    # 5b. Genus regex '^A' -> 45 genera
+    t.navigate(BASE + "/search")
+    t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
+    t.wait(3)
+    t.execute_script(HOOK)
+    t.type_text(By.CSS_SELECTOR, "input[formcontrolname='genus']", "^A")
+    t.click(By.XPATH, "//button[contains(., 'Search genus')]")
+    t.wait_for_url_contains("/genus_regex/", timeout=30)
+    t.wait(4)
+    heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
+    check(
+        "genus regex '^A' returns 45 genera",
+        heading == "Found 45 Genera", f"'{heading}'",
+    )
+    log = log_text(t)
+    check(
+        "genus API URL segment is percent-encoded (^A -> %5EA)",
+        "genus/regex/%5EA" in log,
+        "no encoded URL in app log",
+    )
+
+    # 5c. Family regex 'ceae$' -> 132 families
+    t.navigate(BASE + "/search")
+    t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
+    t.wait(3)
+    t.execute_script(HOOK)
+    t.type_text(By.CSS_SELECTOR, "input[formcontrolname='family']", "ceae$")
+    t.click(By.XPATH, "//button[contains(., 'Search family')]")
+    t.wait_for_url_contains("/family_regex/", timeout=30)
+    t.wait(4)
+    heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
+    check(
+        "family regex 'ceae$' returns 132 families",
+        heading == "Found 132 Families", f"'{heading}'",
+    )
+    log = log_text(t)
+    check(
+        "family API URL segment is percent-encoded (ceae$ -> ceae%24)",
+        "family/regex/ceae%24" in log,
+        "no encoded URL in app log",
+    )
+
+
 def main():
     with FirefoxTester(headless=True) as t:
-        # 1. App boots, redirects to /search
-        t.navigate(BASE + "/")
-        t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
-        check("app boots and title renders", True)
-
-        t.wait(3)
-        t.execute_script(HOOK)
-
-        # 2. Version header matches backend /api/version
-        t.wait(7)
-        version = t.get_text(By.CSS_SELECTOR, "h1.version").strip()
-        api_version = t.execute_script(
-            "return fetch('/api/version').then(r => r.json()).then(j => j.version)"
-        )
-        check(
-            "version header matches backend",
-            version == api_version,
-            f"header='{version}' backend='{api_version}'",
-        )
-
-        # 3. Regex name search: 'marula' in English
-        t.type_text(By.CSS_SELECTOR, "input[formcontrolname='searchterm']", "marula")
-        t.click(By.XPATH, "//button[contains(., 'Search names')]")
-        t.wait_for_url_contains("/trees/Eng/marula", timeout=30)
-        t.wait(4)
-        heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
-        rows = t.execute_script("return document.querySelectorAll('table tr').length")
-        name_search_ok = check(
-            "name search 'marula' returns 6 trees",
-            "6 Trees" in heading, f"'{heading}', rows={rows}",
-        )
-
-        # 4. First result links to detail page (needs step 3 results)
-        if name_search_ok:
-            t.click(By.CSS_SELECTOR, "table a")
-            t.wait_for_url_contains("/detail/", timeout=30)
-            t.wait_for_text(By.CSS_SELECTOR, "h2.detail", "Lannea", timeout=30)
-            check("tree detail page renders", True, t.get_text(By.CSS_SELECTOR, "h2.detail").strip())
-        else:
-            check("tree detail page renders", False, "skipped: no search results")
-
-        # 5. Regex encode/decode round-trip: special characters in the search
-        # term must survive  form -> router URL -> TreehttpService.encode()
-        # (encodeURIComponent) -> Express path-param decode -> MongoDB $regex.
-        # The DB is static, so the known-good counts from the pre-change
-        # version are the ground truth.
-
-        # 5a. Name search with default term 'wood\u2020?$' (thorn, '?', '$') -> 212 trees
-        t.navigate(BASE + "/search")
-        t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
-        t.wait(3)
-        t.execute_script(HOOK)
-        t.type_text(By.CSS_SELECTOR, "input[formcontrolname='searchterm']", "wood\u2020?$")
-        t.click(By.XPATH, "//button[contains(., 'Search names')]")
-        t.wait_for_url_contains("/trees/Eng/", timeout=30)
-        t.wait(6)  # 212 results take a moment to render
-        heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
-        check(
-            "name search 'wood\u2020?$' returns 212 trees",
-            heading == "Found 212 Trees", f"'{heading}'",
-        )
-        log = log_text(t)
-        check(
-            "cnlan API URL segment is percent-encoded (wood\u2020?$ -> wood%E2%80%A0%3F%24)",
-            "cnlan/Eng/wood%E2%80%A0%3F%24" in log,
-            "no encoded URL in app log",
-        )
-
-        # 5b. Genus regex '^A' -> 45 genera
-        t.navigate(BASE + "/search")
-        t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
-        t.wait(3)
-        t.execute_script(HOOK)
-        t.type_text(By.CSS_SELECTOR, "input[formcontrolname='genus']", "^A")
-        t.click(By.XPATH, "//button[contains(., 'Search genus')]")
-        t.wait_for_url_contains("/genus_regex/", timeout=30)
-        t.wait(4)
-        heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
-        check(
-            "genus regex '^A' returns 45 genera",
-            heading == "Found 45 Genera", f"'{heading}'",
-        )
-        log = log_text(t)
-        check(
-            "genus API URL segment is percent-encoded (^A -> %5EA)",
-            "genus/regex/%5EA" in log,
-            "no encoded URL in app log",
-        )
-
-        # 5c. Family regex 'ceae$' -> 132 families
-        t.navigate(BASE + "/search")
-        t.wait_for_text(By.CSS_SELECTOR, "h1", TITLE, timeout=30)
-        t.wait(3)
-        t.execute_script(HOOK)
-        t.type_text(By.CSS_SELECTOR, "input[formcontrolname='family']", "ceae$")
-        t.click(By.XPATH, "//button[contains(., 'Search family')]")
-        t.wait_for_url_contains("/family_regex/", timeout=30)
-        t.wait(4)
-        heading = t.get_text(By.CSS_SELECTOR, "h2").strip()
-        check(
-            "family regex 'ceae$' returns 132 families",
-            heading == "Found 132 Families", f"'{heading}'",
-        )
-        log = log_text(t)
-        check(
-            "family API URL segment is percent-encoded (ceae$ -> ceae%24)",
-            "family/regex/ceae%24" in log,
-            "no encoded URL in app log",
-        )
-
         try:
-            t.screenshot("/tmp/trees-smoke.png")
+            run_checks(t)
         finally:
-            dump_logs(t, "final")
+            try:
+                t.screenshot("/tmp/trees-smoke.png")
+            except Exception as e:
+                print(f"(screenshot failed: {e})")
+            try:
+                dump_logs(t, "final")
+            except Exception as e:
+                print(f"(log dump failed: {e})")
 
     if failures:
         print(f"\n{len(failures)} CHECK(S) FAILED: {failures}")
